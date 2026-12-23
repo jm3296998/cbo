@@ -192,11 +192,11 @@ else
     esac
 fi
 
-# Strip accidental whitespace/newlines from pasted credentials
-CF_API_TOKEN="$(printf '%s' "${CF_API_TOKEN}" | tr -d '\r\n ')"
-CF_API_KEY="$(printf '%s' "${CF_API_KEY}" | tr -d '\r\n ')"
-CF_EMAIL="$(printf '%s' "${CF_EMAIL}" | tr -d '\r\n ')"
-CF_ACCOUNT_ID="$(printf '%s' "${CF_ACCOUNT_ID}" | tr -d '\r\n ')"
+# Strip accidental whitespace/newlines/control chars from pasted credentials
+CF_API_TOKEN="$(printf '%s' "${CF_API_TOKEN}" | LC_ALL=C tr -cd 'a-zA-Z0-9._-')"
+CF_API_KEY="$(printf '%s' "${CF_API_KEY}" | LC_ALL=C tr -cd 'a-zA-Z0-9._-')"
+CF_EMAIL="$(printf '%s' "${CF_EMAIL}" | LC_ALL=C tr -cd '[:graph:]')"
+CF_ACCOUNT_ID="$(printf '%s' "${CF_ACCOUNT_ID}" | LC_ALL=C tr -cd 'a-fA-F0-9')"
 
 # Write curl auth header file with 0600 permissions so secrets never appear in `ps`
 TMP_HEADER_FILE="$(mktemp)"
@@ -281,12 +281,18 @@ if [[ -z "${CF_HOSTNAME}" ]]; then
         jq -r '.result[] | "  - \(.name)"' <<<"${zones_resp}"
     fi
     echo
-    read -r -p "Enter full domain/subdomain to connect (e.g. panel.example.com): " CF_HOSTNAME
+    read -r -e -p "Enter full domain/subdomain to connect (e.g. panel.example.com): " CF_HOSTNAME
 fi
 
-# Normalize hostname
-CF_HOSTNAME="$(printf '%s' "${CF_HOSTNAME}" | tr '[:upper:]' '[:lower:]' | sed -E 's#^https?://##; s#/.*$##; s#[[:space:]]+##g')"
-[[ -n "${CF_HOSTNAME}" && "${CF_HOSTNAME}" == *.* ]] \
+# Normalize hostname: strip ANSI escapes, invalid UTF-8/control bytes, scheme, path, port
+CF_HOSTNAME="$(printf '%s' "${CF_HOSTNAME}" \
+    | LC_ALL=C sed -E $'s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g' \
+    | LC_ALL=C tr '[:upper:]' '[:lower:]' \
+    | LC_ALL=C tr -cd 'a-z0-9.:/-' \
+    | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##' \
+    | LC_ALL=C tr -cd 'a-z0-9.-' \
+    | sed -E 's/^\.+//; s/\.+$//; s/\.+/./g')"
+[[ -n "${CF_HOSTNAME}" && "${CF_HOSTNAME}" == *.* && "${CF_HOSTNAME}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] \
     || err "Invalid hostname: ${CF_HOSTNAME}"
 
 # Resolve Zone ID by walking up hostname labels (works even with >50 zones)
@@ -349,11 +355,11 @@ if [[ -z "${TUNNEL_NAME}" ]]; then
     if [[ "${NON_INTERACTIVE}" == true ]]; then
         TUNNEL_NAME="${default_tname}"
     else
-        read -r -p "Tunnel name (default: ${default_tname}): " input_tname
+        read -r -e -p "Tunnel name (default: ${default_tname}): " input_tname
         TUNNEL_NAME="${input_tname:-${default_tname}}"
     fi
 fi
-TUNNEL_NAME="$(printf '%s' "${TUNNEL_NAME}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+TUNNEL_NAME="$(printf '%s' "${TUNNEL_NAME}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-')"
 [[ -n "${TUNNEL_NAME}" ]] || err "Invalid tunnel name."
 
 # ------------------------------------------------------------------------------
@@ -396,7 +402,12 @@ if jq -e '.success == true' >/dev/null 2>&1 <<<"${current_cfg_raw}"; then
         {
             config: {
                 ingress: (
-                    (($cur.result.config.ingress // []) | map(select(.hostname != null and .hostname != $host)))
+                    (($cur.result.config.ingress // [])
+                        | map(select(
+                            .hostname != null
+                            and .hostname != $host
+                            and (.hostname | test("^[a-z0-9]([a-z0-9.-]*[a-z0-9])$"))
+                        )))
                     + [{hostname: $host, service: $svc}, {service: "http_status:404"}]
                 )
             }
